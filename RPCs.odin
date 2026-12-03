@@ -1,7 +1,7 @@
 // BF_REP/RPCs.odin
 package BF_REP
 
-import "core:log"
+RPC_Proc :: struct {}
 
 /* 
 //*[WEB INFO]
@@ -28,11 +28,6 @@ Additionally, in specific frameworks like Unreal Engine, RPCs are categorized by
 *Remote RPC: Executed on the remote side of a connection (either server or client), never locally. 
 *NetMulticast RPC: Executed on the server and all relevant connected clients simultaneously
 */*/
-
-RPC_Proc :: struct {
-    
-}
-
 // Stubb
 RPC :: proc(rpc_proc: RPC_Proc, synchronous: bool) -> bool {
     received: bool = false

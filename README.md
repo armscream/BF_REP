@@ -27,7 +27,9 @@ version = { major = 0, minor = 0, patch = 1 }
 
 ## Current State
 
-- Planned, but not implemented.
+- v0.0.1: server-side chunk-based interest management shipped.
+  - See `Engine/src/Modules/BF_REP/Interest.odin` for the `Interest_Manager` data plane and `Engine/src/Modules/BF_REP/tests_interest.odin` for the 14-test suite (all green, zero leaks).
+  - Rep_Rule / Rep_Serializer / RPCs are still stubbed; the network layer (BF_ENet extension) will drain the per-tick delta events and turn them into wire packets.
 
 ## License
 
