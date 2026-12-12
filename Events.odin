@@ -1,44 +1,106 @@
 // BF_REP/Events.odin
+//
+// RepNotify: client-side callbacks fired when a replicated component changes.
+// Durable state changes go through Rep_Component; this is the notification half,
+// not a second replication path. Collect from the ECS dirty keys, then dispatch
+// after the state has been applied.
+
 package BF_REP
 
-//*INFO from web below, not going to stubb anything here for now. I am not sure how i will, or if i will implement events, 
-// I likely need either or both RPCs and Events, but most replication should be done through the Rep_Component as that is
-// likely the easiest, and probably most performant way to do things.
+import "base:runtime"
+import ECS "../BF_ECS"
 
-/* //*[WEB INFO]
-*In Unreal Engine, replication events (also called RepNotify or OnRep functions) are callback functions that fire on
-the client when a replicated property changes.  They are the counterpart to RPCs for handling stateful changes,
-whereas RPCs handle transient/one-off events. 
+Rep_Notify_Proc :: proc(
+	entity: ECS.Entity,
+	component: ECS.Component_ID,
+	revision: ECS.Component_Revision,
+	user_data: rawptr,
+)
 
-*How They Work == You attach them to a property using the ReplicatedUsing specifier:
-*
-*   UPROPERTY(ReplicatedUsing = OnRep_Health) 
-*   uint32 Health;
+Rep_Event :: struct {
+	entity:    ECS.Entity,
+	component: ECS.Component_ID,
+	revision:  ECS.Component_Revision,
+}
 
-*   UFUNCTION()
-*   void OnRep_Health();
+Rep_Notify :: struct {
+	component: ECS.Component_ID,
+	callback:  Rep_Notify_Proc,
+}
 
-The engine automatically calls OnRep_Health() on the client whenever Health changes and gets replicated. You can also 
-receive the previous value as a parameter:
+Rep_Event_Queue :: struct {
+	allocator: runtime.Allocator,
+	events:    [dynamic]Rep_Event,
+	notifies:  [dynamic]Rep_Notify,
+}
 
-*void OnRep_Health(uint32 LastHealth);
+rep_event_queue_init :: proc(
+	queue: ^Rep_Event_Queue,
+	allocator := context.allocator,
+) -> bool {
+	if queue == nil do return false
+	if queue.allocator.procedure != nil do return false
+	queue.allocator = allocator
+	queue.events = make([dynamic]Rep_Event, 0, 32, allocator)
+	queue.notifies = make([dynamic]Rep_Notify, 0, 8, allocator)
+	return true
+}
 
-*Key Behaviors
-Client-only by default — the engine calls OnRep automatically on clients.  On the server, you must call it manually 
-(in Blueprint, "Set with Rep Notify" does this for you). 
-Listen server caveat — OnRep does not fire on the host of a listen server because data never passes through the network 
-layer.  You need to call it manually in that case.
-Conditional notification — use DOREPLIFETIME_CONDITION_NOTIFY to control when the callback fires:
-*REPNOTIFY_Always — fires every time the property replicates
-*REPNOTIFY_OnChanged — fires only when the value actually changes 
+rep_event_queue_destroy :: proc(queue: ^Rep_Event_Queue) {
+	if queue == nil do return
+	delete(queue.events)
+	delete(queue.notifies)
+	queue^ = {}
+}
 
-View all
-When to Use OnRep vs. RPCs
-Scenario	Use
-Stateful changes (health, inventory, door open/closed)	Replicated property + OnRep
-Transient / one-off events (explosion VFX, sound cue)	Multicast / Client RPC
-Client → Server communication	Server RPC
+// rep_event_register subscribes a callback to one component. COMPONENT_INVALID
+// subscribes to every component (a wildcard used for debugging/telemetry).
+rep_event_register :: proc(
+	queue: ^Rep_Event_Queue,
+	component: ECS.Component_ID,
+	callback: Rep_Notify_Proc,
+) -> bool {
+	if queue == nil || callback == nil do return false
+	append(&queue.notifies, Rep_Notify{component = component, callback = callback})
+	return true
+}
 
-*The golden rule: replicated properties + OnRep for state, RPCs for transient events. This avoids the problem of 
-*late-joining clients missing one-shot RPCs, since replicated state is always available on new connections. 
-*/*/
+// rep_event_collect copies changed (entity, component) keys into the queue. The
+// caller clears the ECS dirty set after every consumer has read it.
+rep_event_collect :: proc(
+	world: ^ECS.World,
+	queue: ^Rep_Event_Queue,
+	keys: []ECS.Revision_Key,
+) -> int {
+	if world == nil || queue == nil do return 0
+	count := 0
+	for key in keys {
+		if key.component == ECS.COMPONENT_INVALID do continue
+		entity := ECS.Entity {
+			ix  = key.entity_ix,
+			gen = key.entity_gen,
+		}
+		append(&queue.events, Rep_Event {
+			entity    = entity,
+			component = key.component,
+			revision  = ECS.world_revision_get(world, entity, key.component),
+		})
+		count += 1
+	}
+	return count
+}
+
+// rep_event_dispatch fires every matching callback, then clears the queue.
+rep_event_dispatch :: proc(queue: ^Rep_Event_Queue, user_data: rawptr = nil) -> int {
+	if queue == nil do return 0
+	fired := 0
+	for event in queue.events {
+		for notify in queue.notifies {
+			if notify.component != ECS.COMPONENT_INVALID && notify.component != event.component do continue
+			notify.callback(event.entity, event.component, event.revision, user_data)
+			fired += 1
+		}
+	}
+	clear(&queue.events)
+	return fired
+}

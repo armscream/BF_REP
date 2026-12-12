@@ -9,7 +9,7 @@ IDENTITY :: Core.Lib_Descriptor {
 	name             = "BF_REP",
 	version          = Core.Version{0, 0, 1},
 	author           = "armscream",
-	description      = "Minimal BF_ECS: entity storage, world partition, and DAG-registered ECS systems.",
+	description      = "Server-authoritative replication: Rep_Component policies, quantization, RPC and RepNotify routing.",
 	component_kind   = .Module,
 	type             = .ECS,
 	flags            = {.Runtime, .Provides_Service},
@@ -30,7 +30,7 @@ IDENTITY :: Core.Lib_Descriptor {
 		has_min_version = true,
 		optional        = false, 
     }},
-	dependency_count = 1,
+	dependency_count = 2,
 }
 // === END MODULE_IDENTITY ===
 
@@ -52,7 +52,7 @@ when #config(BUILDING_REP_DLL, false) {
 
 module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 	_ = ctx
-	log.warn("[REP] module loaded — implementation pending")
+	log.info("[REP] module loaded")
 	return true
 }
 module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
