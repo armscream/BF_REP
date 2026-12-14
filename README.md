@@ -27,9 +27,18 @@ version = { major = 0, minor = 0, patch = 1 }
 
 ## Current State
 
-- v0.0.1: server-side chunk-based interest management shipped.
-  - See `Engine/src/Modules/BF_REP/Interest.odin` for the `Interest_Manager` data plane and `Engine/src/Modules/BF_REP/tests_interest.odin` for the 14-test suite (all green, zero leaks).
-  - Rep_Rule / Rep_Serializer / RPCs are still stubbed; the network layer (BF_ENet extension) will drain the per-tick delta events and turn them into wire packets.
+- v0.0.1: Stage 5 BF_REP core shipped (`Rep_Component`, quantization, RPCs,
+  RepNotify, record path, shared HEADLESS/LOCAL server session) and Stage 6
+  chunk subscription shipped:
+  - `Interest.odin`: allocation-free geometric interest update, chunk
+    subscription state machine, client/ chunk indexes and per-chunk dirty index.
+  - `Chunk_Protocol.odin` + `Chunk_Subscription.odin`: request/grant/snapshot
+    pagination with hash verification, epoch resync, bit-packed deltas with
+    acked baselines, per-client byte budgets and adaptive delta cadence.
+  - `Interpolation.odin`: client snapshot interpolation.
+  - Tests: `tests_rep_core.odin` and `tests_chunk_subscription.odin` (26 green).
+  - The transport layer (BF_ENet / GNS) will drain the server outbox and route
+    `Chunk_Request` / acks back into the session.
 
 ## License
 

@@ -336,6 +336,9 @@ Rep_Client_State :: struct {
 	// entity on first apply (Stage 5 entity record path; chunk baselines are
 	// Stage 6).
 	entities:  map[ECS.Entity]ECS.Entity,
+	// Chunk baseline ownership on the receive side, used for release cleanup
+	// and migration (no ghosts).
+	chunk_entities: map[ECS.Chunk_ID][dynamic]ECS.Entity,
 }
 
 rep_client_state_init :: proc(
@@ -348,11 +351,17 @@ rep_client_state_init :: proc(
 	state.allocator = allocator
 	state.world = world
 	state.entities = make(map[ECS.Entity]ECS.Entity, allocator)
+	state.chunk_entities = make(map[ECS.Chunk_ID][dynamic]ECS.Entity, allocator)
 	return true
 }
 
 rep_client_state_destroy :: proc(state: ^Rep_Client_State) {
 	if state == nil do return
+	for chunk in state.chunk_entities {
+		list := state.chunk_entities[chunk]
+		delete(list)
+	}
+	delete(state.chunk_entities)
 	delete(state.entities)
 	state^ = {}
 }
