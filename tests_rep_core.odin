@@ -5,6 +5,7 @@
 package BF_REP
 
 import "core:math"
+import "core:mem"
 import "core:testing"
 import mth "../../Core/BF_Math"
 import ECS "../BF_ECS"
@@ -360,4 +361,473 @@ rep_notify_fires_on_changed_components :: proc(t: ^testing.T) {
 	testing.expect_value(t, rep_event_collect(world, &queue, keys), 1)
 	testing.expect_value(t, rep_event_dispatch(&queue, &record), 2)
 	testing.expect_value(t, record.last.revision, second)
+}
+
+@(private)
+Test_Health :: struct {
+	value: f32,
+}
+
+@(private)
+Test_Health_Wire :: struct #packed {
+	value: u16,
+}
+
+@(private)
+test_rep_health_encode :: proc(
+	world: ^ECS.World,
+	entity: ECS.Entity,
+	out: ^[dynamic]u8,
+	user_data: rawptr,
+) -> bool {
+	_ = world
+	table := cast(^ode.Table(Test_Health))user_data
+	if table == nil || out == nil do return false
+	health := ode.table__get_component_by_entity(table, entity)
+	if health == nil do return false
+	wire := Test_Health_Wire{value = rep_quantize_u16(health.value, 0, 100)}
+	return rep_encode_append(out, &wire, size_of(Test_Health_Wire))
+}
+
+@(private)
+test_rep_health_decode :: proc(
+	world: ^ECS.World,
+	entity: ECS.Entity,
+	payload: []u8,
+	user_data: rawptr,
+) -> bool {
+	_ = world
+	table := cast(^ode.Table(Test_Health))user_data
+	if table == nil || len(payload) != size_of(Test_Health_Wire) do return false
+	wire: Test_Health_Wire
+	mem.copy(&wire, raw_data(payload), len(payload))
+	health := ode.table__get_component_by_entity(table, entity)
+	if health == nil {
+		added, err := ode.add_component(table, entity)
+		if err != nil do return false
+		health = added
+	}
+	health.value = rep_dequantize_u16(wire.value, 0, 100)
+	return true
+}
+
+// End-to-end entity record path: a Transform + Health entity replicates
+// through Rep_Component, ECS change detection drives the delta, and the client
+// world receives quantized state within each codec's error budget.
+@(test)
+rep_transform_and_health_replicate_through_delta_packet :: proc(t: ^testing.T) {
+	settings := ECS.WORLD_DEFAULT_SETTINGS
+	settings.entities_capacity = 16
+	settings.builtin_capacity = 8
+	server_world := ECS.world_create(settings)
+	client_world := ECS.world_create(settings)
+	if server_world == nil || client_world == nil {
+		testing.fail(t)
+		return
+	}
+	defer ECS.world_destroy(server_world)
+	defer ECS.world_destroy(client_world)
+
+	health_server: ode.Table(Test_Health)
+	health_client: ode.Table(Test_Health)
+	if ode.table__init(&health_server, &server_world.gameplay.ecs, 8) != nil ||
+	   ode.table__init(&health_client, &client_world.gameplay.ecs, 8) != nil {
+		testing.fail(t)
+		return
+	}
+	health_id := ECS.world_register_component(
+		Test_Health, server_world, .Gameplay, "Test_Health", &health_server, {.Runtime, .Replicable},
+	)
+	health_id_client := ECS.world_register_component(
+		Test_Health, client_world, .Gameplay, "Test_Health", &health_client, {.Runtime, .Replicable},
+	)
+	if health_id == ECS.COMPONENT_INVALID || health_id_client != health_id {
+		testing.fail(t)
+		return
+	}
+
+	rep_table: ode.Table(Rep_Component)
+	if ode.table__init(&rep_table, &server_world.gameplay.ecs, 8) != nil {
+		testing.fail(t)
+		return
+	}
+	if ECS.world_register_component(
+		Rep_Component, server_world, .Gameplay, "Rep_Component", &rep_table, {.Runtime, .Replicable},
+	) == ECS.COMPONENT_INVALID {
+		testing.fail(t)
+		return
+	}
+
+	transform_id := ECS.component_id(ECS.Transform, &server_world.registry)
+	if transform_id == ECS.COMPONENT_INVALID ||
+	   transform_id != ECS.component_id(ECS.Transform, &client_world.registry) {
+		testing.fail(t)
+		return
+	}
+
+	entity := ECS.world_create_entity(server_world)
+	if entity == ECS.ENTITY_INVALID {
+		testing.fail(t)
+		return
+	}
+	transform, transform_err := ode.add_component(&server_world.builtin.transform, entity)
+	health, health_err := ode.add_component(&health_server, entity)
+	declaration, declaration_err := ode.add_component(&rep_table, entity)
+	if transform_err != nil || health_err != nil || declaration_err != nil {
+		testing.fail(t)
+		return
+	}
+	transform.local = ECS.Transform_Local {
+		position = {12.5, 3.25, -7.0},
+		rotation = quaternion(w = 0.70710677, x = 0.70710677, y = 0, z = 0),
+		scale    = {1.0, 2.0, 1.0},
+	}
+	health.value = 73.4
+	testing.expect(t, rep_component_add(declaration, Rep_Entry{
+		component = transform_id,
+		ownership = .All,
+		policy    = .Continuous,
+		priority  = 5,
+		channel   = .Unreliable_Sequenced,
+	}))
+	testing.expect(t, rep_component_add(declaration, Rep_Entry{
+		component         = health_id,
+		ownership         = .All,
+		policy            = .Dormant,
+		priority          = 8,
+		channel           = .Reliable_Ordered,
+		rate_floor_ticks  = 2,
+	}))
+
+	transform_revision := ECS.world_revision_touch(server_world, entity, transform_id)
+	health_revision := ECS.world_revision_touch(server_world, entity, health_id)
+	if transform_revision == ECS.COMPONENT_REVISION_NONE ||
+	   health_revision == ECS.COMPONENT_REVISION_NONE {
+		testing.fail(t)
+		return
+	}
+
+	transform_config := Rep_Transform_Codec_Config {
+		position_min = {-50, 0, -50},
+		position_max = {50, 100, 50},
+		scale_min    = {0.1, 0.1, 0.1},
+		scale_max    = {10, 10, 10},
+	}
+	transform_codec := rep_transform_codec(&transform_config)
+	health_codec_server := Rep_Codec {
+		encode    = test_rep_health_encode,
+		decode    = test_rep_health_decode,
+		max_error = rep_u16_error(0, 100),
+		user_data = rawptr(&health_server),
+	}
+	health_codec_client := health_codec_server
+	health_codec_client.user_data = rawptr(&health_client)
+
+	server_codecs, client_codecs: Rep_Codec_Registry
+	if !rep_codec_registry_init(&server_codecs) || !rep_codec_registry_init(&client_codecs) {
+		testing.fail(t)
+		return
+	}
+	defer rep_codec_registry_destroy(&server_codecs)
+	defer rep_codec_registry_destroy(&client_codecs)
+	testing.expect(t, rep_codec_register(&server_codecs, transform_id, transform_codec))
+	testing.expect(t, rep_codec_register(&client_codecs, transform_id, transform_codec))
+	testing.expect(t, rep_codec_register(&server_codecs, health_id, health_codec_server))
+	testing.expect(t, rep_codec_register(&client_codecs, health_id, health_codec_client))
+
+	packet: Rep_Packet
+	if !rep_packet_init(&packet) {
+		testing.fail(t)
+		return
+	}
+	defer rep_packet_destroy(&packet)
+	send_states := make(map[Rep_Send_Key]Rep_Send_State)
+	defer delete(send_states)
+	client_state: Rep_Client_State
+	if !rep_client_state_init(&client_state, client_world) {
+		testing.fail(t)
+		return
+	}
+	defer rep_client_state_destroy(&client_state)
+
+	// Tick 0: both components are dirty and fit within the policies.
+	keys := ECS.world_revision_dirty(server_world)
+	count, ok := rep_build_delta(
+		server_world, &rep_table, keys, Client_ID(1), nil, nil,
+		&server_codecs, &send_states, 0, &packet,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 2)
+	ECS.world_revision_clear_dirty(server_world)
+	saw_transform := false
+	saw_health := false
+	for record in packet.records {
+		if record.component == transform_id {
+			saw_transform = true
+			testing.expect_value(t, record.revision, transform_revision)
+		}
+		if record.component == health_id {
+			saw_health = true
+			testing.expect_value(t, record.revision, health_revision)
+		}
+	}
+	testing.expect(t, saw_transform, "transform record present")
+	testing.expect(t, saw_health, "health record present")
+
+	applied, applied_ok := rep_apply_packet(&client_state, &client_codecs, &packet)
+	testing.expect(t, applied_ok)
+	testing.expect_value(t, applied, 2)
+	client_entity, mapped := client_state.entities[entity]
+	testing.expect(t, mapped, "client entity created from record")
+	if !mapped {
+		return
+	}
+	client_transform := ode.table__get_component_by_entity(&client_world.builtin.transform, client_entity)
+	client_health := ode.table__get_component_by_entity(&health_client, client_entity)
+	if client_transform == nil || client_health == nil {
+		testing.fail(t)
+		return
+	}
+	bound := transform_codec.max_error + 1e-4
+	testing.expectf(t, abs(client_transform.local.position.x - 12.5) <= bound, "x=%f", client_transform.local.position.x)
+	testing.expectf(t, abs(client_transform.local.position.y - 3.25) <= bound, "y=%f", client_transform.local.position.y)
+	testing.expectf(t, abs(client_transform.local.position.z + 7.0) <= bound, "z=%f", client_transform.local.position.z)
+	testing.expectf(t, abs(client_transform.local.scale.y - 2.0) <= bound, "scale=%f", client_transform.local.scale.y)
+	rotation_dot := abs(
+		client_transform.local.rotation.w * 0.70710677 + client_transform.local.rotation.x * 0.70710677,
+	)
+	testing.expectf(t, rotation_dot >= 1 - REP_QUAT_QUANT_MAX_ERROR, "rotation dot=%f", rotation_dot)
+	testing.expectf(t, abs(client_health.value - 73.4) <= rep_u16_error(0, 100) + 1e-4, "health=%f", client_health.value)
+	testing.expect(t, ECS.world_revision_get(client_world, client_entity, transform_id) != ECS.COMPONENT_REVISION_NONE)
+	testing.expect(t, ECS.world_revision_get(client_world, client_entity, health_id) != ECS.COMPONENT_REVISION_NONE)
+
+	// Tick 1: no ECS changes. Continuous transform still replicates; Dormant
+	// health is omitted because it was not dirtied.
+	rep_packet_clear(&packet)
+	keys = ECS.world_revision_dirty(server_world)
+	count, ok = rep_build_delta(
+		server_world, &rep_table, keys, Client_ID(1), nil, nil,
+		&server_codecs, &send_states, 1, &packet,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, packet.records[0].component, transform_id)
+	applied, applied_ok = rep_apply_packet(&client_state, &client_codecs, &packet)
+	testing.expect(t, applied_ok)
+	testing.expect_value(t, applied, 1)
+
+	// Tick 2: health becomes dirty, passes its rate floor and reaches the client.
+	health.value = 42.0
+	ECS.world_revision_touch(server_world, entity, health_id)
+	rep_packet_clear(&packet)
+	keys = ECS.world_revision_dirty(server_world)
+	count, ok = rep_build_delta(
+		server_world, &rep_table, keys, Client_ID(1), nil, nil,
+		&server_codecs, &send_states, 2, &packet,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 2)
+	ECS.world_revision_clear_dirty(server_world)
+	applied, applied_ok = rep_apply_packet(&client_state, &client_codecs, &packet)
+	testing.expect(t, applied_ok)
+	testing.expect_value(t, applied, 2)
+	testing.expectf(t, abs(client_health.value - 42.0) <= rep_u16_error(0, 100) + 1e-4, "health=%f", client_health.value)
+
+	// Tick 3: health changes again but is still inside its rate floor, so only
+	// the Continuous transform goes out.
+	health.value = 43.0
+	ECS.world_revision_touch(server_world, entity, health_id)
+	rep_packet_clear(&packet)
+	keys = ECS.world_revision_dirty(server_world)
+	count, ok = rep_build_delta(
+		server_world, &rep_table, keys, Client_ID(1), nil, nil,
+		&server_codecs, &send_states, 3, &packet,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, packet.records[0].component, transform_id)
+	applied, applied_ok = rep_apply_packet(&client_state, &client_codecs, &packet)
+	testing.expect(t, applied_ok)
+	testing.expect_value(t, applied, 1)
+	testing.expectf(t, abs(client_health.value - 42.0) <= rep_u16_error(0, 100) + 1e-4, "health unchanged=%f", client_health.value)
+	ECS.world_revision_clear_dirty(server_world)
+}
+
+@(private)
+test_rep_server_mode_scene :: proc(t: ^testing.T, mode: Server_Mode) {
+	settings := ECS.WORLD_DEFAULT_SETTINGS
+	settings.entities_capacity = 16
+	settings.builtin_capacity = 8
+	server_world := ECS.world_create(settings)
+	client_world := ECS.world_create(settings)
+	if server_world == nil || client_world == nil {
+		testing.fail(t)
+		return
+	}
+	defer ECS.world_destroy(server_world)
+	defer ECS.world_destroy(client_world)
+
+	rep_table: ode.Table(Rep_Component)
+	if ode.table__init(&rep_table, &server_world.gameplay.ecs, 8) != nil {
+		testing.fail(t)
+		return
+	}
+	if ECS.world_register_component(
+		Rep_Component, server_world, .Gameplay, "Rep_Component", &rep_table, {.Runtime, .Replicable},
+	) == ECS.COMPONENT_INVALID {
+		testing.fail(t)
+		return
+	}
+	transform_id := ECS.component_id(ECS.Transform, &server_world.registry)
+	if transform_id == ECS.COMPONENT_INVALID ||
+	   transform_id != ECS.component_id(ECS.Transform, &client_world.registry) {
+		testing.fail(t)
+		return
+	}
+
+	entity := ECS.world_create_entity(server_world)
+	if entity == ECS.ENTITY_INVALID {
+		testing.fail(t)
+		return
+	}
+	transform, transform_err := ode.add_component(&server_world.builtin.transform, entity)
+	declaration, declaration_err := ode.add_component(&rep_table, entity)
+	if transform_err != nil || declaration_err != nil {
+		testing.fail(t)
+		return
+	}
+	transform.local = ECS.Transform_Local {
+		position = {9.5, -2.0, 4.25},
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {1, 1, 1},
+	}
+	testing.expect(t, rep_component_add(declaration, Rep_Entry{
+		component = transform_id,
+		ownership = .All,
+		policy    = .Continuous,
+		channel   = .Unreliable_Sequenced,
+	}))
+	ECS.world_revision_touch(server_world, entity, transform_id)
+
+	config := Rep_Transform_Codec_Config {
+		position_min = {-20, -20, -20},
+		position_max = {20, 20, 20},
+		scale_min    = {0.1, 0.1, 0.1},
+		scale_max    = {4, 4, 4},
+	}
+	codec := rep_transform_codec(&config)
+	server_codecs, client_codecs: Rep_Codec_Registry
+	if !rep_codec_registry_init(&server_codecs) || !rep_codec_registry_init(&client_codecs) {
+		testing.fail(t)
+		return
+	}
+	defer rep_codec_registry_destroy(&server_codecs)
+	defer rep_codec_registry_destroy(&client_codecs)
+	testing.expect(t, rep_codec_register(&server_codecs, transform_id, codec))
+	testing.expect(t, rep_codec_register(&client_codecs, transform_id, codec))
+
+	server: Rep_Server
+	if !rep_server_init(&server, server_world, &rep_table, &server_codecs, {
+		mode = mode, snapshot_interval = 2,
+	}) {
+		testing.fail(t)
+		return
+	}
+	defer rep_server_destroy(&server)
+	client_state: Rep_Client_State
+	if !rep_client_state_init(&client_state, client_world) {
+		testing.fail(t)
+		return
+	}
+	defer rep_client_state_destroy(&client_state)
+
+	if mode == .Local {
+		testing.expect(t, rep_server_attach_local_host(&server, Client_ID(1), &client_state, &client_codecs))
+	} else {
+		testing.expect(t, rep_server_add_client(&server, Client_ID(1)))
+	}
+
+	// Tick 1 is not a snapshot tick.
+	records, ok := rep_server_step(&server)
+	testing.expect(t, ok)
+	testing.expect_value(t, records, 0)
+	testing.expect_value(t, server.tick, u64(1))
+
+	if mode == .Headless {
+		// Tick 2 is due, but the client is still Connecting.
+		records, ok = rep_server_step(&server)
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 0)
+		client := rep_server_find_client(&server, Client_ID(1))
+		if client == nil {
+			testing.fail(t)
+			return
+		}
+		testing.expect_value(t, client.status, Rep_Client_Status.Connecting)
+		testing.expect(t, !client.has_snapshot)
+
+		testing.expect(t, rep_server_set_client_status(&server, Client_ID(1), .Connected))
+		records, ok = rep_server_step(&server) // tick 3: not due
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 0)
+		records, ok = rep_server_step(&server) // tick 4: due
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 1)
+		client = rep_server_find_client(&server, Client_ID(1))
+		if client == nil {
+			testing.fail(t)
+			return
+		}
+		testing.expect(t, client.has_snapshot)
+		testing.expect_value(t, client.last_snapshot_tick, u64(4))
+		testing.expect_value(t, len(client.packet.records), 1)
+		applied, applied_ok := rep_apply_packet(&client_state, &client_codecs, &client.packet)
+		testing.expect(t, applied_ok)
+		testing.expect_value(t, applied, 1)
+
+		testing.expect(t, rep_server_set_client_status(&server, Client_ID(1), .Disconnecting))
+		records, ok = rep_server_step(&server) // tick 5: not due
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 0)
+		records, ok = rep_server_step(&server) // tick 6: due, but disconnecting
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 0)
+	} else {
+		// The LOCAL loopback host is connected and applies the tick-2 packet
+		// through the same client path.
+		records, ok = rep_server_step(&server)
+		testing.expect(t, ok)
+		testing.expect_value(t, records, 1)
+		client := rep_server_find_client(&server, Client_ID(1))
+		if client == nil {
+			testing.fail(t)
+			return
+		}
+		testing.expect(t, client.has_snapshot)
+		testing.expect_value(t, client.last_snapshot_tick, u64(2))
+		testing.expect_value(t, len(client.packet.records), 1)
+	}
+
+	testing.expect_value(t, len(client_state.entities), 1)
+	client_entity, mapped := client_state.entities[entity]
+	testing.expect(t, mapped, "client entity replicated")
+	if !mapped {
+		return
+	}
+	client_transform := ode.table__get_component_by_entity(&client_world.builtin.transform, client_entity)
+	if client_transform == nil {
+		testing.fail(t)
+		return
+	}
+	bound := codec.max_error + 1e-4
+	testing.expectf(t, abs(client_transform.local.position.x - 9.5) <= bound, "x=%f", client_transform.local.position.x)
+	testing.expectf(t, abs(client_transform.local.position.y + 2.0) <= bound, "y=%f", client_transform.local.position.y)
+	testing.expectf(t, abs(client_transform.local.position.z - 4.25) <= bound, "z=%f", client_transform.local.position.z)
+	testing.expect(t, ECS.world_revision_get(client_world, client_entity, transform_id) != ECS.COMPONENT_REVISION_NONE)
+}
+
+@(test)
+rep_server_headless_and_local_replicate_same_scene :: proc(t: ^testing.T) {
+	test_rep_server_mode_scene(t, .Headless)
+	test_rep_server_mode_scene(t, .Local)
 }
