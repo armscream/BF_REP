@@ -53,7 +53,7 @@ Rep_Server :: struct {
 	local_host_id:      Client_ID,
 	local_host:         ^Rep_Client_State,
 	local_host_codecs:  ^Rep_Codec_Registry,
-	// Stage 7: optional prediction authority and loopback prediction client.
+	// Optional prediction authority and loopback prediction client.
 	prediction:         ^Rep_Prediction_Server,
 	local_prediction:   ^Rep_Prediction_Client,
 }

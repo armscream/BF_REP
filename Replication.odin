@@ -189,7 +189,7 @@ Rep_Packet :: struct {
 	allocator:          runtime.Allocator,
 	bytes:              [dynamic]u8,
 	records:            [dynamic]Rep_Record,
-	// Stage 7: owned authoritative states + processed input sequences for the
+	// Owned authoritative states + processed input sequences for the
 	// receiving client (quantized on the wire).
 	prediction_records: [dynamic]Rep_Prediction_Record,
 }
@@ -339,8 +339,7 @@ Rep_Client_State :: struct {
 	allocator: runtime.Allocator,
 	world:     ^ECS.World,
 	// Server entity handle -> receive-side entity. An absent record creates the
-	// entity on first apply (Stage 5 entity record path; chunk baselines are
-	// Stage 6).
+	// entity on first apply (chunk baselines are the durable snapshot path).
 	entities:  map[ECS.Entity]ECS.Entity,
 	// Chunk baseline ownership on the receive side, used for release cleanup
 	// and migration (no ghosts).

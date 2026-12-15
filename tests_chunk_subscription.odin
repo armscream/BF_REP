@@ -1,4 +1,4 @@
-// Pins Stage 6: interest-driven chunk subscriptions, verifiable snapshots with
+// Pins interest-driven chunk subscriptions, verifiable snapshots with
 // pagination, queued mutations replayed after Snapshot_End, unreliable-sequenced
 // deltas with acked baselines, release cleanup, migration resync, byte budgets
 // across 100+ clients and client snapshot interpolation.

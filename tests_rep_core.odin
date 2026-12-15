@@ -1,4 +1,4 @@
-// Pins the Stage 5 replication core: change policies, quantization error
+// Pins the replication core: change policies, quantization error
 // budgets, Rep_Component declarations, ownership-filtered change gather,
 // RPC target routing and RepNotify dispatch.
 

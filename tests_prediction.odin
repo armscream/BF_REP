@@ -1,4 +1,4 @@
-// Pins Stage 7: quantized input sequencing/redundancy, server-authoritative
+// Pins quantized input sequencing/redundancy, server-authoritative
 // application, client prediction with rewind/replay and smooth visual
 // correction, dormant interaction rejection rollback, prediction abort on
 // chunk release/epoch change, server lag compensation and the input/snapshot

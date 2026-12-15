@@ -28,11 +28,9 @@ version = { major = 0, minor = 0, patch = 1 }
 
 ## Current State
 
-- v0.0.1: Stage 5 BF_REP core shipped (`Rep_Component`, quantization, RPCs,
-  RepNotify, record path, shared HEADLESS/LOCAL server session), Stage 6
-  chunk subscription shipped, Stage 7 prediction/reconciliation/lag
-  compensation shipped, and the BF_ENet transport bridge is wired into the
-  engine process:
+- v0.0.1: BF_REP core, chunk subscription, prediction/reconciliation/lag
+  compensation, terrain deformation networking and the BF_ENet transport bridge
+  are wired into the engine process:
   - `Interest.odin`: allocation-free geometric interest update, chunk
     subscription state machine, client/ chunk indexes and per-chunk dirty index.
   - `Chunk_Protocol.odin` + `Chunk_Subscription.odin`: request/grant/snapshot
@@ -63,10 +61,16 @@ version = { major = 0, minor = 0, patch = 1 }
     snapshot records, client input send and prediction reconcile on received
     `Rep_Packet`.
   - `Chunk_Subscription.odin`: prediction aborts on chunk release and epoch
-    changes.
+    changes; terrain page checkpoints ride chunk snapshot streams and command
+    batches/checkpoint resends share the chunk outbox and byte budget.
+  - `Terrain_Deform.odin`: quantized brush command batches coalesced per
+    client/region/tick, reliable-ordered scoped to chunk subscribers, per-page
+    i16 delta checkpoints with sequence, periodic checkpoint resends,
+    compaction that persists pages and bumps chunk epochs, and per-client
+    deformation budgets that drop cosmetic dabs first.
   - Tests: `tests_rep_core.odin`, `tests_chunk_subscription.odin`,
-    `tests_interest_streamer.odin`, `tests_net_session.odin` and
-    `tests_prediction.odin` (37 green).
+    `tests_interest_streamer.odin`, `tests_net_session.odin`,
+    `tests_prediction.odin` and `tests_terrain_deform.odin` (42 green).
 
 ## License
 

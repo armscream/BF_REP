@@ -1,7 +1,7 @@
 // BF_REP/Chunk_Protocol.odin
 //
 // Wire messages and bit-packed record framing for interest-driven chunk
-// subscription (Stage 6). The ECS chunk is the network cell: entities and
+// subscription. The ECS chunk is the network cell: entities and
 // (later) terrain deformation share one chunk key. Payloads are a compact
 // stream of records whose header is a 64-bit bit-packed word:
 //

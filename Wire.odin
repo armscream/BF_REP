@@ -11,7 +11,7 @@ import "core:mem"
 import ECS "../BF_ECS"
 import mth "../../Core/BF_Math"
 
-REP_WIRE_VERSION :: u8(2)
+REP_WIRE_VERSION :: u8(3)
 
 Rep_Wire_Kind :: enum u8 {
 	Chunk_Request   = 1,
@@ -338,7 +338,7 @@ rep_wire_encode_chunk_message :: proc(
 	out: ^[dynamic]u8,
 ) -> bool {
 	if message == nil || out == nil do return false
-	if u8(message.kind) > u8(Chunk_Server_Message_Kind.Delta) do return false
+	if u8(message.kind) > u8(Chunk_Server_Message_Kind.TerrainCheckpoint) do return false
 	rep_wire_begin(out, .Chunk_Message)
 	rep_wire_put_u8(out, u8(message.kind))
 	rep_wire_put_u64(out, u64(message.chunk))
@@ -378,7 +378,7 @@ rep_wire_decode_chunk_message :: proc(
 	r := reader
 
 	raw_kind, ok_kind := rep_wire_read_u8(&r)
-	if !ok_kind || raw_kind > u8(Chunk_Server_Message_Kind.Delta) do return false
+	if !ok_kind || raw_kind > u8(Chunk_Server_Message_Kind.TerrainCheckpoint) do return false
 	chunk, ok_chunk := rep_wire_read_u64(&r)
 	if !ok_chunk do return false
 	epoch, ok_epoch := rep_wire_read_u64(&r)

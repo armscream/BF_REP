@@ -6,7 +6,7 @@
 // interested in. This layer unions that per-client interest into one
 // server-side residency demand set, deduplicated across clients, and turns
 // demand changes into rate-limited load / unload requests for a chunk backend
-// (BF_MapDB's streamer today, a network sender in Stage 6).
+// (BF_MapDB's streamer today, a network sender in the replication layer).
 //
 //   interest_manager_update(manager, tick)
 //   interest_streamer_update(streamer, tick)

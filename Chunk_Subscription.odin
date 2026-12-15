@@ -1,6 +1,6 @@
 // BF_REP/Chunk_Subscription.odin
 //
-// Interest-driven chunk subscription (Stage 6). The client requests ECS chunks;
+// Interest-driven chunk subscription. The client requests ECS chunks;
 // the server authorizes each request, captures a verifiable snapshot of all
 // durable replicated data in that chunk at its current Chunk_Epoch, streams it
 // in ordered pages, then sends unreliable-sequenced deltas while the chunk is
@@ -67,6 +67,8 @@ Chunk_Server_Message_Kind :: enum u8 {
 	SnapshotPage,
 	SnapshotEnd,
 	Delta,
+	TerrainCommand,
+	TerrainCheckpoint,
 }
 
 Chunk_Server_Message :: struct {
@@ -83,8 +85,8 @@ Chunk_Server_Message :: struct {
 	record_count: u32,
 	byte_size:    u32,
 	deny_reason:  Chunk_Deny_Reason,
-	// Owned payload for SnapshotPage / Delta messages. Empty for control
-	// messages.
+	// Owned payload for SnapshotPage / Delta / TerrainCommand /
+	// TerrainCheckpoint messages. Empty for control messages.
 	bytes:        []u8,
 }
 
@@ -158,6 +160,8 @@ Rep_Chunk_Server :: struct {
 	scratch_delta:    [dynamic]u8,
 	scratch_keys:     [dynamic]Chunk_Record_Key,
 	scratch_seen:     map[Chunk_Record_Key]bool,
+	// Optional terrain deformation replication layer.
+	terrain:          ^Rep_Terrain_Server,
 }
 
 rep_chunk_server_init :: proc(
@@ -461,6 +465,14 @@ chunk_server_capture_snapshot :: proc(
 			had_record = true
 		}
 		if had_record do snapshot.entity_count += 1
+	}
+
+	if server.terrain != nil {
+		if !rep_terrain_server_capture_chunk(
+			server.terrain, chunk, &snapshot.stream, &snapshot.record_count,
+		) {
+			return false
+		}
 	}
 
 	snapshot.byte_size = u32(len(snapshot.stream))
@@ -804,6 +816,14 @@ rep_chunk_server_update :: proc(
 	idx := ECS.world_chunk_index(server.world)
 	if idx == nil do return 0, false
 
+	// Terrain command events, checkpoints and compaction run before
+	// chunk epoch detection so a compaction bump resyncs subscribers this tick.
+	if server.terrain != nil {
+		terrain_messages, terrain_ok := rep_terrain_server_update(server.terrain, tick)
+		messages += terrain_messages
+		if !terrain_ok do ok = false
+	}
+
 	// Route this tick's ECS dirty keys into the chunk -> dirty index.
 	ECS_keys := ECS.world_revision_dirty(server.world)
 	interest_manager_refresh_chunk_dirty(server.manager, ECS_keys)
@@ -1010,6 +1030,9 @@ Client_Chunk_Subscription :: struct {
 	chunk:             ECS.Chunk_ID,
 	epoch:             ECS.Chunk_Epoch,
 	assembling:        bool,
+	// awaiting_snapshot is true from Grant/EpochChanged until SnapshotEnd so
+	// live terrain commands are deferred behind the snapshot checkpoint.
+	awaiting_snapshot: bool,
 	expected:          Snapshot_Begin,
 	assemble:          [dynamic]u8,
 	next_page:         u32,
@@ -1024,8 +1047,10 @@ Rep_Chunk_Client :: struct {
 	interpolator:  Rep_Interpolator,
 	current_tick:  u64,
 	has_tick:      bool,
-	// Stage 7: owned-entity prediction aborts on unsubscribe / epoch change.
+	// Owned-entity prediction aborts on unsubscribe / epoch change.
 	prediction:    ^Rep_Prediction_Client,
+	// Terrain deformation apply/checkpoint sink.
+	terrain:       ^Rep_Terrain_Client,
 }
 
 rep_chunk_client_init :: proc(
@@ -1068,6 +1093,24 @@ rep_chunk_client_set_prediction :: proc(
 ) -> bool {
 	if client == nil do return false
 	client.prediction = prediction
+	return true
+}
+
+rep_chunk_client_set_terrain :: proc(
+	client: ^Rep_Chunk_Client,
+	terrain: ^Rep_Terrain_Client,
+) -> bool {
+	if client == nil do return false
+	client.terrain = terrain
+	return true
+}
+
+rep_chunk_server_set_terrain :: proc(
+	server: ^Rep_Chunk_Server,
+	terrain: ^Rep_Terrain_Server,
+) -> bool {
+	if server == nil do return false
+	server.terrain = terrain
 	return true
 }
 
@@ -1199,6 +1242,14 @@ chunk_client_apply_stream :: proc(
 	for offset < len(stream) {
 		record, decoded := rep_chunk_decode_record(stream, &offset)
 		if !decoded do return records, false
+		if record.component == REP_CHUNK_COMPONENT_TERRAIN_PAGE {
+			if client.terrain == nil do return records, false
+			if !rep_terrain_client_apply_checkpoint(client.terrain, record.payload) {
+				return records, false
+			}
+			records += 1
+			continue
+		}
 		codec, found := rep_codec_find(client.registry, record.component)
 		if !found do return records, false
 
@@ -1297,6 +1348,7 @@ rep_chunk_client_apply_message :: proc(
 		sub := chunk_client_ensure_sub(client, chunk)
 		if sub == nil do return .Bad_Input
 		sub.epoch = message.epoch
+		sub.awaiting_snapshot = true
 		return .None
 
 	case .Denied:
@@ -1309,8 +1361,10 @@ rep_chunk_client_apply_message :: proc(
 		sub.epoch = message.epoch
 		sub.last_seq = 0
 		sub.assembling = false
+		sub.awaiting_snapshot = true
 		sub.next_page = 0
 		clear(&sub.assemble)
+		rep_terrain_client_clear_deferred(client.terrain, chunk)
 		return .None
 
 	case .SnapshotBegin:
@@ -1334,6 +1388,7 @@ rep_chunk_client_apply_message :: proc(
 			pages        = message.pages,
 		}
 		sub.assembling = true
+		sub.awaiting_snapshot = true
 		sub.next_page = 0
 		clear(&sub.assemble)
 		return .None
@@ -1374,9 +1429,13 @@ rep_chunk_client_apply_message :: proc(
 		}
 		chunk_client_reconcile_snapshot_entities(client.state, chunk, new_list)
 		sub.assembling = false
+		sub.awaiting_snapshot = false
 		sub.last_seq = 0
 		sub.epoch = message.epoch
 		clear(&sub.assemble)
+		if !rep_terrain_client_flush_deferred(client.terrain, chunk) {
+			return .Decode_Failed
+		}
 		return .None
 
 	case .Delta:
@@ -1388,6 +1447,36 @@ rep_chunk_client_apply_message :: proc(
 		_, decoded := chunk_client_apply_stream(client, chunk, message.bytes[:], nil)
 		if !decoded do return .Decode_Failed
 		sub.last_seq = message.seq
+		return .None
+
+	case .TerrainCommand:
+		sub := chunk_client_find_sub(client, chunk)
+		if sub == nil do return .Unknown_Subscription
+		if message.epoch != sub.epoch do return .Epoch_Mismatch
+		if client.terrain == nil do return .Decode_Failed
+		if sub.awaiting_snapshot || sub.assembling {
+			if !rep_terrain_client_queue_commands(client.terrain, chunk, message.bytes[:]) {
+				return .Decode_Failed
+			}
+			return .None
+		}
+		if !rep_terrain_client_apply_commands(client.terrain, message.bytes[:]) {
+			return .Decode_Failed
+		}
+		return .None
+
+	case .TerrainCheckpoint:
+		sub := chunk_client_find_sub(client, chunk)
+		if sub == nil do return .Unknown_Subscription
+		if message.epoch != sub.epoch do return .Epoch_Mismatch
+		if client.terrain == nil do return .Decode_Failed
+		if sub.awaiting_snapshot || sub.assembling {
+			// The snapshot that is in flight carries a fresher checkpoint.
+			return .None
+		}
+		if !rep_terrain_client_apply_checkpoint(client.terrain, message.bytes[:]) {
+			return .Decode_Failed
+		}
 		return .None
 	}
 	return .None
@@ -1436,6 +1525,7 @@ rep_chunk_client_release :: proc(
 			_ = rep_prediction_client_abort_local_entity(client.prediction, entity)
 		}
 	}
+	rep_terrain_client_clear_deferred(client.terrain, chunk)
 	delete_key(&client.state.chunk_entities, chunk)
 	for entity in list {
 		if chunk_client_any_chunk_has(client.state, entity) do continue
@@ -1465,4 +1555,26 @@ rep_chunk_client_apply_outbox :: proc(
 		if err == .None do applied += 1
 	}
 	return applied, first_error
+}
+
+// Package-level helpers used by the terrain deformation layer to share the
+// chunk server's outbox, byte budget and client accounting.
+rep_chunk_server_emit_message :: proc(
+	server: ^Rep_Chunk_Server,
+	client: Client_ID,
+	message: Chunk_Server_Message,
+) -> bool {
+	if server == nil do return false
+	rec := chunk_server_ensure_client(server, client)
+	if rec == nil do return false
+	return chunk_server_emit(server, rec, message)
+}
+
+rep_chunk_server_client_bytes_this_update :: proc(
+	server: ^Rep_Chunk_Server,
+	client: Client_ID,
+) -> int {
+	rec := chunk_server_find_client(server, client)
+	if rec == nil do return 0
+	return rec.bytes_sent_this_update
 }
