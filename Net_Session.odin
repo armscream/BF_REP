@@ -54,6 +54,10 @@ Rep_Net_Server_Session :: struct {
 	local_chunk_client: ^Rep_Chunk_Client,
 	scratch:            [dynamic]u8,
 	running:            bool,
+	messages_sent:      u64,
+	bytes_sent:         u64,
+	messages_received:  u64,
+	bytes_received:     u64,
 }
 
 rep_net_server_init :: proc(
@@ -252,6 +256,8 @@ rep_net_server_update :: proc(
 			case .Disconnected:
 				rep_net_server_on_disconnected(session, event.connection)
 			case .Message:
+				session.messages_received += 1
+				session.bytes_received += u64(len(event.payload))
 				if client_id, has := session.connections[event.connection]; has {
 					rep_net_server_handle_message(session, client_id, event.payload)
 				}
@@ -299,6 +305,8 @@ rep_net_server_update :: proc(
 				ok = false
 			} else {
 				sent += 1
+				session.messages_sent += 1
+				session.bytes_sent += u64(len(session.scratch))
 			}
 		}
 		rep_chunk_server_clear_outbox(session.chunk_server)
@@ -334,6 +342,8 @@ rep_net_server_update :: proc(
 				ok = false
 			} else {
 				sent += 1
+				session.messages_sent += 1
+				session.bytes_sent += u64(len(session.scratch))
 			}
 		}
 	}
@@ -374,6 +384,10 @@ Rep_Net_Client_Session :: struct {
 	messages:        u64,
 	chunk_errors:    u32,
 	rep_errors:      u32,
+	messages_sent:      u64,
+	bytes_sent:         u64,
+	messages_received:  u64,
+	bytes_received:     u64,
 }
 
 rep_net_client_init :: proc(
@@ -424,6 +438,13 @@ rep_net_client_destroy :: proc(session: ^Rep_Net_Client_Session) {
 	session^ = {}
 }
 
+@(private = "file")
+rep_net_client_note_send :: proc(session: ^Rep_Net_Client_Session, ok: bool) {
+	if !ok || session == nil do return
+	session.messages_sent += 1
+	session.bytes_sent += u64(len(session.scratch))
+}
+
 rep_net_client_send_ack :: proc(
 	session: ^Rep_Net_Client_Session,
 	chunk: ECS.Chunk_ID,
@@ -431,9 +452,11 @@ rep_net_client_send_ack :: proc(
 ) -> bool {
 	if session == nil || !session.running || !session.connected do return false
 	if !rep_wire_encode_chunk_ack(chunk, seq, &session.scratch) do return false
-	return enet.net_transport_send(
+	ok := enet.net_transport_send(
 		&session.transport, session.connection, .Unreliable_Unsequenced, session.scratch[:],
 	) == .None
+	rep_net_client_note_send(session, ok)
+	return ok
 }
 
 rep_net_client_send_request :: proc(
@@ -444,9 +467,11 @@ rep_net_client_send_request :: proc(
 		return false
 	}
 	if !rep_wire_encode_chunk_request(request, &session.scratch) do return false
-	return enet.net_transport_send(
+	ok := enet.net_transport_send(
 		&session.transport, session.connection, .Reliable_Ordered, session.scratch[:],
 	) == .None
+	rep_net_client_note_send(session, ok)
+	return ok
 }
 
 rep_net_client_request_chunks :: proc(
@@ -473,9 +498,11 @@ rep_net_client_send_interest :: proc(
 ) -> bool {
 	if session == nil || !session.running || !session.connected do return false
 	if !rep_wire_encode_interest(position, radius, &session.scratch) do return false
-	return enet.net_transport_send(
+	ok := enet.net_transport_send(
 		&session.transport, session.connection, .Unreliable_Sequenced, session.scratch[:],
 	) == .None
+	rep_net_client_note_send(session, ok)
+	return ok
 }
 
 rep_net_client_set_prediction :: proc(
@@ -495,9 +522,11 @@ rep_net_client_send_input :: proc(
 ) -> bool {
 	if session == nil || packet == nil || !session.running || !session.connected do return false
 	if !rep_wire_encode_input_packet(packet, &session.scratch) do return false
-	return enet.net_transport_send(
+	ok := enet.net_transport_send(
 		&session.transport, session.connection, .Unreliable_Sequenced, session.scratch[:],
 	) == .None
+	rep_net_client_note_send(session, ok)
+	return ok
 }
 
 @(private = "file")
@@ -577,6 +606,8 @@ rep_net_client_update :: proc(
 			session.connection = enet.NET_CONNECTION_INVALID
 			session.last_disconnect = event.reason
 		case .Message:
+			session.messages_received += 1
+			session.bytes_received += u64(len(event.payload))
 			rep_net_client_handle_message(session, event.payload)
 			processed += 1
 		}

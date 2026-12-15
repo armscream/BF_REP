@@ -16,6 +16,7 @@
 package BF_REP
 
 import "base:runtime"
+import "core:math"
 import "core:mem"
 import ECS "../BF_ECS"
 
@@ -197,10 +198,39 @@ rep_terrain_command_quantize :: proc(command: Terrain_Brush_Command) -> Terrain_
 	return c
 }
 
-rep_terrain_command_valid :: proc(command: Terrain_Brush_Command) -> bool {
+@(private = "file")
+terrain_value_finite :: proc(value: f32) -> bool {
+	return !math.is_nan(value) && !math.is_inf(value)
+}
+
+@(private = "file")
+rep_terrain_command_finite :: proc(command: Terrain_Brush_Command) -> bool {
 	if u8(command.tool) > u8(Terrain_Brush_Tool.Squash) do return false
-	if !(command.radius > 0) || !(command.strength > 0) do return false
 	if command.noise_octaves > TERRAIN_BRUSH_MAX_NOISE_OCTAVES do return false
+	return terrain_value_finite(command.radius) &&
+		terrain_value_finite(command.strength) &&
+		terrain_value_finite(command.falloff) &&
+		terrain_value_finite(command.noise_amplitude) &&
+		terrain_value_finite(command.noise_frequency) &&
+		terrain_value_finite(command.rim_offset) &&
+		terrain_value_finite(command.rim_width) &&
+		terrain_value_finite(command.rim_gain) &&
+		terrain_value_finite(command.max_depth)
+}
+
+rep_terrain_command_valid :: proc(command: Terrain_Brush_Command) -> bool {
+	if !rep_terrain_command_finite(command) do return false
+	if !(command.radius > 0) || command.radius > TERRAIN_BRUSH_RADIUS_MAX do return false
+	if !(command.strength > 0) || command.strength > TERRAIN_BRUSH_STRENGTH_MAX do return false
+	if command.falloff < 0 || command.falloff > TERRAIN_BRUSH_FALLOFF_MAX do return false
+	if abs(command.noise_amplitude) > TERRAIN_BRUSH_NOISE_AMPLITUDE_MAX do return false
+	if command.noise_frequency < 0 || command.noise_frequency > TERRAIN_BRUSH_NOISE_FREQUENCY_MAX {
+		return false
+	}
+	if command.rim_offset < 0 || command.rim_offset > TERRAIN_BRUSH_RIM_MAX do return false
+	if command.rim_width < 0 || command.rim_width > TERRAIN_BRUSH_RIM_MAX do return false
+	if abs(command.rim_gain) > TERRAIN_BRUSH_RIM_MAX do return false
+	if command.max_depth < 0 || command.max_depth > TERRAIN_BRUSH_MAX_DEPTH_MAX do return false
 	return true
 }
 
@@ -316,6 +346,7 @@ terrain_read_f32 :: proc(reader: ^Terrain_Wire_Reader) -> (f32, bool) {
 @(private = "file")
 terrain_append_command :: proc(out: ^[dynamic]u8, command: Terrain_Brush_Command) -> bool {
 	if out == nil do return false
+	if !rep_terrain_command_finite(command) do return false
 	c := rep_terrain_command_quantize(command)
 	if !rep_terrain_command_valid(c) do return false
 	terrain_put_u8(out, u8(c.tool))
@@ -470,6 +501,9 @@ rep_terrain_encode_checkpoint :: proc(
 	if sample_count > TERRAIN_DEFORM_MAX_PAGE_SAMPLES || len(page.samples) != sample_count {
 		return false
 	}
+	if !terrain_value_finite(page.offset) || !terrain_value_finite(page.scale) || page.scale < 0 {
+		return false
+	}
 	clear(out)
 	terrain_put_u8(out, TERRAIN_CHECKPOINT_VERSION)
 	terrain_put_u32(out, page.key.region)
@@ -513,6 +547,7 @@ rep_terrain_decode_checkpoint :: proc(
 	if !ok_offset do return false
 	scale, ok_scale := terrain_read_f32(&reader)
 	if !ok_scale do return false
+	if !terrain_value_finite(offset) || !terrain_value_finite(scale) || scale < 0 do return false
 	sequence, ok_sequence := terrain_read_u64(&reader)
 	if !ok_sequence do return false
 
@@ -839,6 +874,7 @@ rep_terrain_server_apply_command :: proc(
 	command: Terrain_Brush_Command,
 ) -> Terrain_Command_Result {
 	if server == nil || server.backend.apply_command == nil do return {}
+	if !rep_terrain_command_finite(command) do return {}
 	c := rep_terrain_command_quantize(command)
 	if !rep_terrain_command_valid(c) do return {}
 	region := terrain_server_ensure_region(server, c.region)

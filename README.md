@@ -68,9 +68,21 @@ version = { major = 0, minor = 0, patch = 1 }
     i16 delta checkpoints with sequence, periodic checkpoint resends,
     compaction that persists pages and bumps chunk epochs, and per-client
     deformation budgets that drop cosmetic dabs first.
+  - `Replay.odin`: deterministic replay recorder/player for ticks, input
+    packets and terrain brush commands (versioned little-endian log reusing the
+    wire codecs), plus FNV-1a state digests for replicated world state,
+    prediction authority and terrain deformation pages. `Metrics.odin` records
+    gather/serialize timings, wire bytes and per-client peak bandwidth with a
+    budget check used by tests and CI.
+  - Hardening: finite/range validation for brush commands and checkpoints in
+    `Terrain_Deform.odin`, NaN/Inf guards in quantization, deterministic fuzzing
+    of all wire/terrain/replay decoders and brush argument combinations, and
+    soak tests for latency/loss prediction rollback, terrain compaction and
+    restart/persistence, and network migration/reconnect under faults.
   - Tests: `tests_rep_core.odin`, `tests_chunk_subscription.odin`,
     `tests_interest_streamer.odin`, `tests_net_session.odin`,
-    `tests_prediction.odin` and `tests_terrain_deform.odin` (42 green).
+    `tests_prediction.odin`, `tests_terrain_deform.odin` and
+    `tests_hardening.odin` (50 green).
 
 ## License
 

@@ -15,6 +15,7 @@ package BF_REP
 
 import "base:runtime"
 import "core:mem"
+import "core:time"
 import ECS "../BF_ECS"
 import ode "../BF_ECS/ode_ecs/src"
 
@@ -162,6 +163,7 @@ Rep_Chunk_Server :: struct {
 	scratch_seen:     map[Chunk_Record_Key]bool,
 	// Optional terrain deformation replication layer.
 	terrain:          ^Rep_Terrain_Server,
+	metrics:          Rep_Metrics,
 }
 
 rep_chunk_server_init :: proc(
@@ -314,6 +316,8 @@ chunk_server_emit :: proc(
 	}
 	append(&server.outbox, out)
 	client.bytes_sent_this_update += wire_size
+	server.metrics.messages_out += 1
+	server.metrics.bytes_out += u64(wire_size)
 	return true
 }
 
@@ -426,6 +430,12 @@ chunk_server_capture_snapshot :: proc(
 	data: ^Chunk_Subscription_Server_Data,
 ) -> bool {
 	if server == nil || data == nil do return false
+	start := time.tick_now()
+	defer {
+		elapsed := time.duration_nanoseconds(time.tick_since(start))
+		if elapsed > 0 do server.metrics.serialize_ns += u64(elapsed)
+		server.metrics.serialize_calls += 1
+	}
 	snapshot := &data.snapshot
 	clear(&snapshot.stream)
 	snapshot.chunk = chunk
@@ -640,7 +650,12 @@ chunk_server_encode_candidate :: proc(
 	codec, found := rep_codec_find(server.codecs, component)
 	if !found do return false
 	clear(&server.scratch_payload)
-	if !codec.encode(server.world, entity, &server.scratch_payload, codec.user_data) do return false
+	encode_start := time.tick_now()
+	encoded := codec.encode(server.world, entity, &server.scratch_payload, codec.user_data)
+	encode_elapsed := time.duration_nanoseconds(time.tick_since(encode_start))
+	if encode_elapsed > 0 do server.metrics.serialize_ns += u64(encode_elapsed)
+	server.metrics.serialize_calls += 1
+	if !encoded do return false
 
 	record_size := REP_CHUNK_RECORD_HEADER_BYTES + len(server.scratch_payload)
 	remaining := chunk_server_remaining_budget(server, client)
@@ -651,6 +666,7 @@ chunk_server_encode_candidate :: proc(
 	if !rep_chunk_append_record(&server.scratch_delta, entity, component, server.scratch_payload[:]) {
 		return false
 	}
+	server.metrics.records_out += 1
 	data.sent_seq[key] = seq
 	server.scratch_seen[key] = true
 	return true
@@ -665,6 +681,12 @@ chunk_server_emit_delta :: proc(
 	tick: u64,
 ) -> int {
 	if server == nil || client == nil || sub == nil || data == nil do return 0
+	start := time.tick_now()
+	defer {
+		elapsed := time.duration_nanoseconds(time.tick_since(start))
+		if elapsed > 0 do server.metrics.serialize_ns += u64(elapsed)
+		server.metrics.serialize_calls += 1
+	}
 
 	if data.has_delta_tick && tick < data.last_delta_tick + u64(client.delta_interval) {
 		return 0
@@ -813,20 +835,29 @@ rep_chunk_server_update :: proc(
 		return 0, false
 	}
 	server.tick = tick
+	server.metrics.ticks += 1
 	idx := ECS.world_chunk_index(server.world)
 	if idx == nil do return 0, false
 
 	// Terrain command events, checkpoints and compaction run before
 	// chunk epoch detection so a compaction bump resyncs subscribers this tick.
 	if server.terrain != nil {
+		terrain_start := time.tick_now()
 		terrain_messages, terrain_ok := rep_terrain_server_update(server.terrain, tick)
+		terrain_elapsed := time.duration_nanoseconds(time.tick_since(terrain_start))
+		if terrain_elapsed > 0 do server.metrics.serialize_ns += u64(terrain_elapsed)
+		server.metrics.serialize_calls += 1
 		messages += terrain_messages
 		if !terrain_ok do ok = false
 	}
 
 	// Route this tick's ECS dirty keys into the chunk -> dirty index.
 	ECS_keys := ECS.world_revision_dirty(server.world)
+	gather_start := time.tick_now()
 	interest_manager_refresh_chunk_dirty(server.manager, ECS_keys)
+	gather_elapsed := time.duration_nanoseconds(time.tick_since(gather_start))
+	if gather_elapsed > 0 do server.metrics.gather_ns += u64(gather_elapsed)
+	server.metrics.gather_calls += 1
 
 	// Detect chunk epoch changes and force a resync for every subscriber.
 	for key, sub in server.manager.subscriptions {
@@ -944,6 +975,9 @@ rep_chunk_server_update :: proc(
 	// Finish per-client update counters and adapt delta cadence to pressure.
 	for _, client in server.clients {
 		client.bytes_sent_last_update = client.bytes_sent_this_update
+		if client.bytes_sent_last_update > server.metrics.peak_client_bytes {
+			server.metrics.peak_client_bytes = client.bytes_sent_last_update
+		}
 		base_interval := max(1, server.settings.delta_interval)
 		max_interval := max(base_interval, server.settings.max_delta_interval)
 		if client.backpressured {

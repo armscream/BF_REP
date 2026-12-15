@@ -43,6 +43,9 @@ rep_position_error :: proc(lo, hi: mth.Vec3) -> f32 {
 rep_quantize_axis :: proc(value, min, max: f32) -> u16 {
 	extent := max - min
 	if extent <= 0 do return 0
+	if math.is_nan(value) do return 0
+	if value <= min do return 0
+	if value >= max do return u16(REP_POSITION_STEPS)
 	t := math.clamp((value - min) / extent, 0, 1)
 	return u16(math.round(t * f32(REP_POSITION_STEPS)))
 }
@@ -76,7 +79,7 @@ REP_SQRT2 :: f32(1.4142135623730951)
 rep_quantize_rotation :: proc(q: quaternion128) -> Rep_Quantized_Quat {
 	v := [4]f32{q.x, q.y, q.z, q.w}
 	length := math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3])
-	if length <= 1e-8 {
+	if math.is_nan(length) || math.is_inf(length) || length <= 1e-8 {
 		return Rep_Quantized_Quat{packed = 0}
 	}
 	for i in 0 ..< 4 do v[i] /= length
@@ -129,6 +132,9 @@ rep_dequantize_rotation :: proc(q: Rep_Quantized_Quat) -> quaternion128 {
 // other bounded values.
 rep_quantize_u16 :: proc(value, min, max: f32) -> u16 {
 	if max <= min do return 0
+	if math.is_nan(value) do return 0
+	if value <= min do return 0
+	if value >= max do return u16(REP_POSITION_STEPS)
 	t := math.clamp((value - min) / (max - min), 0, 1)
 	return u16(math.round(t * f32(REP_POSITION_STEPS)))
 }

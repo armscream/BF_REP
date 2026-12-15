@@ -9,6 +9,7 @@
 package BF_REP
 
 import "base:runtime"
+import "core:time"
 import ECS "../BF_ECS"
 import ode "../BF_ECS/ode_ecs/src"
 
@@ -56,6 +57,7 @@ Rep_Server :: struct {
 	// Optional prediction authority and loopback prediction client.
 	prediction:         ^Rep_Prediction_Server,
 	local_prediction:   ^Rep_Prediction_Client,
+	metrics:            Rep_Metrics,
 }
 
 rep_server_init :: proc(
@@ -207,6 +209,7 @@ rep_server_step :: proc(
 		return 0, false
 	}
 	server.tick += 1
+	server.metrics.ticks += 1
 	for &client in server.clients {
 		rep_packet_clear(&client.packet)
 		client.has_snapshot = false
@@ -221,13 +224,22 @@ rep_server_step :: proc(
 	for i in 0 ..< len(server.clients) {
 		client := &server.clients[i]
 		if client.status != .Connected do continue
+		build_start := time.tick_now()
 		count, built := rep_build_delta(
 			server.world, server.table, keys, client.id,
 			owner_of, owner_data, server.codecs, &client.send_states,
 			server.tick, &client.packet,
 		)
+		build_elapsed := time.duration_nanoseconds(time.tick_since(build_start))
+		if build_elapsed > 0 do server.metrics.serialize_ns += u64(build_elapsed)
+		server.metrics.serialize_calls += 1
 		if !built do return records, false
 		records += count
+		server.metrics.records_out += u64(count)
+		server.metrics.messages_out += 1
+		server.metrics.bytes_out += u64(len(client.packet.bytes)) +
+			u64(len(client.packet.records) * REP_WIRE_RECORD_FIXED_BYTES) +
+			u64(len(client.packet.prediction_records) * 32)
 		if server.prediction != nil {
 			_ = rep_prediction_server_write_snapshot(server.prediction, client.id, &client.packet)
 		}
