@@ -11,7 +11,7 @@ import "core:mem"
 import ECS "../BF_ECS"
 import mth "../../Core/BF_Math"
 
-REP_WIRE_VERSION :: u8(1)
+REP_WIRE_VERSION :: u8(2)
 
 Rep_Wire_Kind :: enum u8 {
 	Chunk_Request   = 1,
@@ -19,6 +19,7 @@ Rep_Wire_Kind :: enum u8 {
 	Chunk_Message   = 3,
 	Rep_Packet      = 4,
 	Interest_Update = 5,
+	Input_Packet    = 6,
 }
 
 Rep_Wire_Interest :: struct {
@@ -165,7 +166,7 @@ rep_wire_begin_read :: proc(data: []u8) -> (kind: Rep_Wire_Kind, reader: Rep_Wir
 	if len(data) < 2 || data[0] != REP_WIRE_VERSION do return .Chunk_Request, {}, false
 	raw_kind := data[1]
 	if raw_kind < u8(Rep_Wire_Kind.Chunk_Request) ||
-	   raw_kind > u8(Rep_Wire_Kind.Interest_Update) {
+	   raw_kind > u8(Rep_Wire_Kind.Input_Packet) {
 		return .Chunk_Request, {}, false
 	}
 	reader = Rep_Wire_Reader{data = data, offset = 2}
@@ -432,6 +433,71 @@ rep_wire_decode_chunk_message :: proc(
 }
 
 // ============================================================================
+// Client input packets
+// ============================================================================
+
+rep_wire_encode_input_packet :: proc(packet: ^Rep_Input_Packet, out: ^[dynamic]u8) -> bool {
+	if packet == nil || out == nil do return false
+	if !rep_input_packet_valid(packet) do return false
+	if packet.entity.ix < -2_147_483_648 || packet.entity.ix > 2_147_483_647 do return false
+	if uint(packet.entity.gen) > 0xFFFF_FFFF do return false
+	rep_wire_begin(out, .Input_Packet)
+	rep_wire_put_u32(out, u32(i32(packet.entity.ix)))
+	rep_wire_put_u32(out, u32(packet.entity.gen))
+	rep_wire_put_u8(out, packet.count)
+	for i in 0 ..< int(packet.count) {
+		cmd := packet.commands[i]
+		rep_wire_put_u64(out, cmd.seq)
+		rep_wire_put_u16(out, transmute(u16)cmd.move_x)
+		rep_wire_put_u16(out, transmute(u16)cmd.move_z)
+		rep_wire_put_u16(out, cmd.yaw)
+		rep_wire_put_u16(out, cmd.buttons)
+	}
+	return true
+}
+
+rep_wire_decode_input_packet :: proc(data: []u8, out: ^Rep_Input_Packet) -> bool {
+	if out == nil do return false
+	out^ = {}
+	kind, reader, ok := rep_wire_begin_read(data)
+	if !ok || kind != .Input_Packet do return false
+	r := reader
+	nx, ok_ix := rep_wire_read_i32(&r)
+	if !ok_ix do return false
+	gen, ok_gen := rep_wire_read_u32(&r)
+	if !ok_gen do return false
+	count, ok_count := rep_wire_read_u8(&r)
+	if !ok_count || count == 0 || int(count) > REP_INPUT_HISTORY_MAX do return false
+	out.entity = ECS.Entity{ix = int(nx), gen = uint(gen)}
+	out.count = count
+	for i in 0 ..< int(count) {
+		seq, ok_seq := rep_wire_read_u64(&r)
+		if !ok_seq do return false
+		mx, ok_x := rep_wire_read_u16(&r)
+		if !ok_x do return false
+		mz, ok_z := rep_wire_read_u16(&r)
+		if !ok_z do return false
+		yaw, ok_yaw := rep_wire_read_u16(&r)
+		if !ok_yaw do return false
+		buttons, ok_buttons := rep_wire_read_u16(&r)
+		if !ok_buttons do return false
+		out.commands[i] = Rep_Input_Command {
+			seq     = seq,
+			move_x  = transmute(i16)mx,
+			move_z  = transmute(i16)mz,
+			yaw     = yaw,
+			buttons = buttons,
+		}
+	}
+	if !rep_wire_finish(&r) do return false
+	if !rep_input_packet_valid(out) {
+		out^ = {}
+		return false
+	}
+	return true
+}
+
+// ============================================================================
 // Component replication packets
 // ============================================================================
 
@@ -454,6 +520,24 @@ rep_wire_encode_rep_packet :: proc(packet: ^Rep_Packet, out: ^[dynamic]u8) -> bo
 		rep_wire_put_u64(out, u64(record.revision))
 		rep_wire_put_u32(out, u32(record.length))
 		rep_wire_put_bytes(out, packet.bytes[record.offset:record.offset + record.length])
+	}
+	rep_wire_put_u32(out, u32(len(packet.prediction_records)))
+	for record in packet.prediction_records {
+		if record.entity.ix < -2_147_483_648 || record.entity.ix > 2_147_483_647 {
+			return false
+		}
+		if uint(record.entity.gen) > 0xFFFF_FFFF do return false
+		rep_wire_put_u32(out, u32(i32(record.entity.ix)))
+		rep_wire_put_u32(out, u32(record.entity.gen))
+		rep_wire_put_u64(out, record.last_input_seq)
+		rep_wire_put_u16(out, record.wire.position.x)
+		rep_wire_put_u16(out, record.wire.position.y)
+		rep_wire_put_u16(out, record.wire.position.z)
+		rep_wire_put_u16(out, record.wire.velocity.x)
+		rep_wire_put_u16(out, record.wire.velocity.y)
+		rep_wire_put_u16(out, record.wire.velocity.z)
+		rep_wire_put_u16(out, record.wire.yaw)
+		rep_wire_put_u16(out, record.wire.interact_count)
 	}
 	return true
 }
@@ -500,7 +584,55 @@ rep_wire_decode_rep_packet :: proc(
 		})
 	}
 
-	if len(out.records) != int(count) || !rep_wire_finish(&r) {
+	if len(out.records) != int(count) {
+		rep_packet_destroy(out)
+		return false
+	}
+	prediction_count, ok_prediction_count := rep_wire_read_u32(&r)
+	if !ok_prediction_count {
+		rep_packet_destroy(out)
+		return false
+	}
+	// 8 (entity ix/gen) + 8 (seq) + 8 * 2 bytes of state.
+	if int(prediction_count) * 32 > len(r.data) - r.offset {
+		rep_packet_destroy(out)
+		return false
+	}
+	for i in 0 ..< int(prediction_count) {
+		ix, ok_ix := rep_wire_read_i32(&r)
+		if !ok_ix do break
+		gen, ok_gen := rep_wire_read_u32(&r)
+		if !ok_gen do break
+		seq, ok_seq := rep_wire_read_u64(&r)
+		if !ok_seq do break
+		px, ok_px := rep_wire_read_u16(&r)
+		if !ok_px do break
+		py, ok_py := rep_wire_read_u16(&r)
+		if !ok_py do break
+		pz, ok_pz := rep_wire_read_u16(&r)
+		if !ok_pz do break
+		vx, ok_vx := rep_wire_read_u16(&r)
+		if !ok_vx do break
+		vy, ok_vy := rep_wire_read_u16(&r)
+		if !ok_vy do break
+		vz, ok_vz := rep_wire_read_u16(&r)
+		if !ok_vz do break
+		yaw, ok_yaw := rep_wire_read_u16(&r)
+		if !ok_yaw do break
+		interact, ok_interact := rep_wire_read_u16(&r)
+		if !ok_interact do break
+		append(&out.prediction_records, Rep_Prediction_Record {
+			entity         = ECS.Entity{ix = int(ix), gen = uint(gen)},
+			last_input_seq = seq,
+			wire = Rep_Prediction_Wire {
+				position       = Rep_Quantized_Vec3{px, py, pz},
+				velocity       = Rep_Quantized_Vec3{vx, vy, vz},
+				yaw            = yaw,
+				interact_count = interact,
+			},
+		})
+	}
+	if len(out.prediction_records) != int(prediction_count) || !rep_wire_finish(&r) {
 		rep_packet_destroy(out)
 		return false
 	}

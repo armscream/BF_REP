@@ -186,9 +186,12 @@ Rep_Record :: struct {
 }
 
 Rep_Packet :: struct {
-	allocator: runtime.Allocator,
-	bytes:     [dynamic]u8,
-	records:   [dynamic]Rep_Record,
+	allocator:          runtime.Allocator,
+	bytes:              [dynamic]u8,
+	records:            [dynamic]Rep_Record,
+	// Stage 7: owned authoritative states + processed input sequences for the
+	// receiving client (quantized on the wire).
+	prediction_records: [dynamic]Rep_Prediction_Record,
 }
 
 rep_packet_init :: proc(packet: ^Rep_Packet, allocator := context.allocator) -> bool {
@@ -197,6 +200,7 @@ rep_packet_init :: proc(packet: ^Rep_Packet, allocator := context.allocator) -> 
 	packet.allocator = allocator
 	packet.bytes = make([dynamic]u8, 0, 256, allocator)
 	packet.records = make([dynamic]Rep_Record, 0, 16, allocator)
+	packet.prediction_records = make([dynamic]Rep_Prediction_Record, 0, 4, allocator)
 	return true
 }
 
@@ -204,6 +208,7 @@ rep_packet_destroy :: proc(packet: ^Rep_Packet) {
 	if packet == nil do return
 	delete(packet.bytes)
 	delete(packet.records)
+	delete(packet.prediction_records)
 	packet^ = {}
 }
 
@@ -211,6 +216,7 @@ rep_packet_clear :: proc(packet: ^Rep_Packet) {
 	if packet == nil do return
 	clear(&packet.bytes)
 	clear(&packet.records)
+	clear(&packet.prediction_records)
 }
 
 // Per-client, per-component policy timing. The caller owns the map and keeps it

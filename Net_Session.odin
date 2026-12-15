@@ -222,6 +222,13 @@ rep_net_server_handle_message :: proc(
 		_ = interest_manager_set_position(session.interest, client_id, interest.position)
 		_ = interest_manager_set_radius(session.interest, client_id, interest.radius)
 
+	case .Input_Packet:
+		packet: Rep_Input_Packet
+		if !rep_wire_decode_input_packet(payload, &packet) do return
+		if session.rep_server != nil && session.rep_server.prediction != nil {
+			_, _ = rep_prediction_server_ingest(session.rep_server.prediction, client_id, &packet)
+		}
+
 	case .Chunk_Message, .Rep_Packet:
 		// Client -> server data messages are ignored in this slice.
 	}
@@ -308,7 +315,10 @@ rep_net_server_update :: proc(
 		)
 		if !step_ok do ok = false
 		for &client in session.rep_server.clients {
-			if !client.has_snapshot || len(client.packet.records) == 0 do continue
+			if !client.has_snapshot ||
+			   (len(client.packet.records) == 0 && len(client.packet.prediction_records) == 0) {
+				continue
+			}
 			if client.id == session.rep_server.local_host_id do continue
 			if !session.transport_active do continue
 			connection, has := session.client_connections[client.id]
@@ -354,6 +364,7 @@ Rep_Net_Client_Session :: struct {
 	state:           ^Rep_Client_State,
 	chunk_client:    ^Rep_Chunk_Client,
 	codecs:          ^Rep_Codec_Registry,
+	prediction:      ^Rep_Prediction_Client,
 	connection:      enet.Net_Connection_ID,
 	connected:       bool,
 	last_disconnect: enet.Net_Disconnect_Reason,
@@ -467,6 +478,28 @@ rep_net_client_send_interest :: proc(
 	) == .None
 }
 
+rep_net_client_set_prediction :: proc(
+	session: ^Rep_Net_Client_Session,
+	prediction: ^Rep_Prediction_Client,
+) -> bool {
+	if session == nil do return false
+	session.prediction = prediction
+	return true
+}
+
+// rep_net_client_send_input sends the redundant input packet on an unreliable
+// sequenced channel; loss is recovered by the last-N command redundancy.
+rep_net_client_send_input :: proc(
+	session: ^Rep_Net_Client_Session,
+	packet: ^Rep_Input_Packet,
+) -> bool {
+	if session == nil || packet == nil || !session.running || !session.connected do return false
+	if !rep_wire_encode_input_packet(packet, &session.scratch) do return false
+	return enet.net_transport_send(
+		&session.transport, session.connection, .Unreliable_Sequenced, session.scratch[:],
+	) == .None
+}
+
 @(private = "file")
 rep_net_client_handle_message :: proc(session: ^Rep_Net_Client_Session, payload: []u8) {
 	kind, ok := rep_wire_kind(payload)
@@ -510,9 +543,16 @@ rep_net_client_handle_message :: proc(session: ^Rep_Net_Client_Session, payload:
 			session.rep_errors += 1
 			return
 		}
+		if session.prediction != nil {
+			_, prediction_applied := rep_prediction_client_apply_packet(session.prediction, &packet)
+			if !prediction_applied {
+				session.rep_errors += 1
+				return
+			}
+		}
 		session.messages += 1
 
-	case .Chunk_Request, .Chunk_Ack, .Interest_Update:
+	case .Chunk_Request, .Chunk_Ack, .Interest_Update, .Input_Packet:
 		// Server -> client control messages are not expected in this slice.
 	}
 }

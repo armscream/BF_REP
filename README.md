@@ -30,8 +30,9 @@ version = { major = 0, minor = 0, patch = 1 }
 
 - v0.0.1: Stage 5 BF_REP core shipped (`Rep_Component`, quantization, RPCs,
   RepNotify, record path, shared HEADLESS/LOCAL server session), Stage 6
-  chunk subscription shipped, and the BF_ENet transport bridge is wired into
-  the engine process:
+  chunk subscription shipped, Stage 7 prediction/reconciliation/lag
+  compensation shipped, and the BF_ENet transport bridge is wired into the
+  engine process:
   - `Interest.odin`: allocation-free geometric interest update, chunk
     subscription state machine, client/ chunk indexes and per-chunk dirty index.
   - `Chunk_Protocol.odin` + `Chunk_Subscription.odin`: request/grant/snapshot
@@ -50,8 +51,22 @@ version = { major = 0, minor = 0, patch = 1 }
     host client (game builds), registering `Rep_Component` and the Transform
     codec on the engine ECS world and ticking at a fixed 60 Hz.
   - `Interpolation.odin`: client snapshot interpolation.
+  - `Prediction.odin`: fixed-tick quantized input commands with last-N
+    redundancy, shared deterministic mover hook, server-authoritative input
+    application/validation, per-sequence prediction ring, rewind/replay on
+    owned-state mismatch and fixed-window visual smoothing; `Rep_Packet`
+    snapshots carry last processed input seq and quantized owned state.
+  - `Lag_Compensation.odin`: server tick history, interpolation to client
+    time, temporary other-entity rewind for instant traces with exact restore
+    and optional deterministic physics world snapshot hooks.
+  - `Wire.odin`/`Net_Session.odin`: `Input_Packet` wire kind, prediction
+    snapshot records, client input send and prediction reconcile on received
+    `Rep_Packet`.
+  - `Chunk_Subscription.odin`: prediction aborts on chunk release and epoch
+    changes.
   - Tests: `tests_rep_core.odin`, `tests_chunk_subscription.odin`,
-    `tests_interest_streamer.odin` and `tests_net_session.odin` (30 green).
+    `tests_interest_streamer.odin`, `tests_net_session.odin` and
+    `tests_prediction.odin` (37 green).
 
 ## License
 

@@ -53,6 +53,9 @@ Rep_Server :: struct {
 	local_host_id:      Client_ID,
 	local_host:         ^Rep_Client_State,
 	local_host_codecs:  ^Rep_Codec_Registry,
+	// Stage 7: optional prediction authority and loopback prediction client.
+	prediction:         ^Rep_Prediction_Server,
+	local_prediction:   ^Rep_Prediction_Client,
 }
 
 rep_server_init :: proc(
@@ -122,6 +125,24 @@ rep_server_set_client_status :: proc(
 	return true
 }
 
+rep_server_attach_prediction :: proc(
+	server: ^Rep_Server,
+	prediction: ^Rep_Prediction_Server,
+) -> bool {
+	if server == nil do return false
+	server.prediction = prediction
+	return true
+}
+
+rep_server_set_local_prediction :: proc(
+	server: ^Rep_Server,
+	prediction: ^Rep_Prediction_Client,
+) -> bool {
+	if server == nil do return false
+	server.local_prediction = prediction
+	return true
+}
+
 rep_server_remove_client :: proc(server: ^Rep_Server, id: Client_ID) -> bool {
 	if server == nil || id == CLIENT_SERVER do return false
 	index, ok := server.client_index[id]
@@ -138,6 +159,7 @@ rep_server_remove_client :: proc(server: ^Rep_Server, id: Client_ID) -> bool {
 		server.local_host_id = CLIENT_SERVER
 		server.local_host = nil
 		server.local_host_codecs = nil
+		server.local_prediction = nil
 	}
 	return true
 }
@@ -189,6 +211,10 @@ rep_server_step :: proc(
 		rep_packet_clear(&client.packet)
 		client.has_snapshot = false
 	}
+	if server.prediction != nil {
+		_, prediction_ok := rep_prediction_server_step(server.prediction, server.tick)
+		if !prediction_ok do return records, false
+	}
 	if !rep_server_snapshot_due(server) do return 0, true
 
 	keys := ECS.world_revision_dirty(server.world)
@@ -202,11 +228,20 @@ rep_server_step :: proc(
 		)
 		if !built do return records, false
 		records += count
+		if server.prediction != nil {
+			_ = rep_prediction_server_write_snapshot(server.prediction, client.id, &client.packet)
+		}
 		client.last_snapshot_tick = server.tick
 		client.has_snapshot = true
 		if server.local_host != nil && client.id == server.local_host_id {
 			_, applied := rep_apply_packet(server.local_host, server.local_host_codecs, &client.packet)
 			if !applied do return records, false
+			if server.local_prediction != nil {
+				_, prediction_applied := rep_prediction_client_apply_packet(
+					server.local_prediction, &client.packet,
+				)
+				if !prediction_applied do return records, false
+			}
 		}
 	}
 	ECS.world_revision_clear_dirty(server.world)

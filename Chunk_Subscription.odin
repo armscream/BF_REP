@@ -1024,6 +1024,8 @@ Rep_Chunk_Client :: struct {
 	interpolator:  Rep_Interpolator,
 	current_tick:  u64,
 	has_tick:      bool,
+	// Stage 7: owned-entity prediction aborts on unsubscribe / epoch change.
+	prediction:    ^Rep_Prediction_Client,
 }
 
 rep_chunk_client_init :: proc(
@@ -1058,6 +1060,27 @@ rep_chunk_client_set_time :: proc(client: ^Rep_Chunk_Client, tick: u64) {
 	if client == nil do return
 	client.current_tick = tick
 	client.has_tick = true
+}
+
+rep_chunk_client_set_prediction :: proc(
+	client: ^Rep_Chunk_Client,
+	prediction: ^Rep_Prediction_Client,
+) -> bool {
+	if client == nil do return false
+	client.prediction = prediction
+	return true
+}
+
+@(private = "file")
+chunk_client_abort_prediction_for_chunk :: proc(
+	client: ^Rep_Chunk_Client,
+	chunk: ECS.Chunk_ID,
+) {
+	if client == nil || client.prediction == nil || client.state == nil do return
+	list := client.state.chunk_entities[chunk]
+	for entity in list {
+		_ = rep_prediction_client_abort_local_entity(client.prediction, entity)
+	}
 }
 
 @(private = "file")
@@ -1280,6 +1303,7 @@ rep_chunk_client_apply_message :: proc(
 		return .Denied
 
 	case .EpochChanged:
+		chunk_client_abort_prediction_for_chunk(client, chunk)
 		sub := chunk_client_ensure_sub(client, chunk)
 		if sub == nil do return .Bad_Input
 		sub.epoch = message.epoch
@@ -1294,7 +1318,9 @@ rep_chunk_client_apply_message :: proc(
 		if sub == nil do return .Bad_Input
 		if sub.epoch != ECS.CHUNK_EPOCH_NONE && message.epoch != ECS.CHUNK_EPOCH_NONE &&
 		   sub.epoch != message.epoch {
-			// The server resynced at a newer epoch; adopt it.
+			// The server resynced at a newer epoch; abort prediction before
+			// adopting the new baseline.
+			chunk_client_abort_prediction_for_chunk(client, chunk)
 		}
 		sub.epoch = message.epoch
 		sub.expected = Snapshot_Begin {
@@ -1405,6 +1431,11 @@ rep_chunk_client_release :: proc(
 	if sub == nil do return 0, false
 
 	list := client.state.chunk_entities[chunk]
+	if client.prediction != nil {
+		for entity in list {
+			_ = rep_prediction_client_abort_local_entity(client.prediction, entity)
+		}
+	}
 	delete_key(&client.state.chunk_entities, chunk)
 	for entity in list {
 		if chunk_client_any_chunk_has(client.state, entity) do continue
