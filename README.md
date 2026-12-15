@@ -17,6 +17,7 @@ version = { major = 0, minor = 0, patch = 1 }
 ## Dependencies
 - BF_DAG
 - BF_ECS
+- BF_ENet
 
 ## Features
 
@@ -28,17 +29,29 @@ version = { major = 0, minor = 0, patch = 1 }
 ## Current State
 
 - v0.0.1: Stage 5 BF_REP core shipped (`Rep_Component`, quantization, RPCs,
-  RepNotify, record path, shared HEADLESS/LOCAL server session) and Stage 6
-  chunk subscription shipped:
+  RepNotify, record path, shared HEADLESS/LOCAL server session), Stage 6
+  chunk subscription shipped, and the BF_ENet transport bridge is wired into
+  the engine process:
   - `Interest.odin`: allocation-free geometric interest update, chunk
     subscription state machine, client/ chunk indexes and per-chunk dirty index.
   - `Chunk_Protocol.odin` + `Chunk_Subscription.odin`: request/grant/snapshot
     pagination with hash verification, epoch resync, bit-packed deltas with
     acked baselines, per-client byte budgets and adaptive delta cadence.
+  - `Wire.odin`: compact wire codec for `Chunk_Request`, chunk acks/interest,
+    `Chunk_Server_Message` (control/snapshot/delta) and `Rep_Packet`.
+  - `Net_Session.odin`: BF_ENet server/client sessions that map connections to
+    `Client_ID`s, route requests/acks/interest into the server state machines,
+    drain chunk outboxes and `Rep_Server` packets onto the wire, apply received
+    messages through the normal receive path, and ack deltas. Supports the
+    LOCAL loopback client path without sockets.
+  - `Session.odin`: `BF_REP.Session` service + `.PostUpdate` game-domain
+    `BF_REP.SessionTick` system. On the first game frame it autostarts a
+    HEADLESS server (server builds) or LOCAL listen server with a loopback
+    host client (game builds), registering `Rep_Component` and the Transform
+    codec on the engine ECS world and ticking at a fixed 60 Hz.
   - `Interpolation.odin`: client snapshot interpolation.
-  - Tests: `tests_rep_core.odin` and `tests_chunk_subscription.odin` (26 green).
-  - The transport layer (BF_ENet / GNS) will drain the server outbox and route
-    `Chunk_Request` / acks back into the session.
+  - Tests: `tests_rep_core.odin`, `tests_chunk_subscription.odin`,
+    `tests_interest_streamer.odin` and `tests_net_session.odin` (30 green).
 
 ## License
 

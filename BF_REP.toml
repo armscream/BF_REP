@@ -4,10 +4,10 @@ component_kind = "Module"
 type = "ECS"
 version = { major = 0, minor = 0, patch = 1 }
 author = "armscream"
-description = "Minimal BF_ECS: entity storage, world partition, and DAG-registered ECS systems."
+description = "Server-authoritative replication: Rep_Component policies, quantization, RPC and RepNotify routing."
 flags = ["Runtime", "Provides_Service"]
 capabilities = ["ECS"]
-dependency_count = 1
+dependency_count = 3
 
 [[dependencies]]
 name = "BF_DAG"
@@ -18,6 +18,13 @@ has_max_version = true
 optional = false
 [[dependencies]]
 name = "BF_ECS"
+min_version = { major = 0, minor = 0, patch = 1 }
+max_version = { major = 9, minor = 9, patch = 9 }
+has_min_version = true
+has_max_version = true
+optional = false
+[[dependencies]]
+name = "BF_ENet"
 min_version = { major = 0, minor = 0, patch = 1 }
 max_version = { major = 9, minor = 9, patch = 9 }
 has_min_version = true
